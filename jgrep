@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+
+# USAGE:   jgrep  <FILE|->  [-k|--key [< KEY >]]  <PATTERN ...>
+#
+# DESCRIPTION
+#    $1 is the path to a json file (or '-' to specify piped input on stdin)
+#    The general idea is to simplify the analysis of a json file.
+#    Helps solve the problem of:
+#      - I know that FILE contains data that answers a question
+#      - Before I can use the data to make a decision, I must parse it from the json
+#      - In order to parse the json, I must know the shapes, keys, etc... and then write the parser.
+#      - By the time I've studied the FILE enough to be able to write the parser, I probably could have just extracted the data manually while reading it...
+#    * We want to transform that conundrum into something more like this:
+#      - I think I remember the names of the keys I'll need
+#      - Wasn't it soemthing like this (run jgrep -k KEY_PATTERNS...) to get a list of matching keys.
+#      - That's right, it was KEY.
+#      - Now I can run `jgrep -k KEY -v` to get all of those key-value pairs
+#        (or `jgrep -k KEY -v VALUE_PATTERN...` to further filter them to only those with matching values)
+#
+# * Digs-out and returns from any nested level by fully traversing the json based purely on types (lambda { array: iterate, object: lambda(iterate keys) })
+#   For each key, it checks if it matches KEY, returns it if so but even if it does not match it still cheks if it is an array or object because the matching key-value pairs could be nested.
+#
+# OPTIONS
+#  -k,--key <KEY_PATTERN ...>    Returns any key-value pairs where the key matches any KEY_PATTERN.
+#                                Matches are returned as JSONL (array of matching objects).
+#
+#  -v,--val <VALUE_PATTERN ...>  Returns any key-value pairs where the value matches any VALUE_PATTERN.
+
+
+#  * -k and -v can be combined optionally.
+
+# Print usage and examples to stderr, then exit
+usage() {
+  cat >&2 <<'HELP'
+jgrep - search JSON files by key and/or value patterns
+
+USAGE
+  jgrep <FILE|->  -k <PATTERN> [...]  [-v <PATTERN> [...]]
+  jgrep <FILE|->  -v <PATTERN> [...]
+  command | jgrep -  -k <PATTERN> [...]
+
+  FILE   Path to a JSON file, or '-' to read from stdin.
+
+OPTIONS
+  -k, --key <PATTERN>     Match keys whose name matches PATTERN (regex).
+                          May be repeated; multiple patterns are OR'd.
+                          Also accepts --key=PATTERN.
+
+  -v, --value <PATTERN>   Match entries whose value (stringified) matches
+                          PATTERN (regex).  May be repeated (OR'd).
+                          Also accepts --value=PATTERN.
+
+  -h, --help              Show this help and exit.
+
+  When both -k and -v are given, results must match BOTH (AND).
+  Patterns use jq's test(), which supports PCRE-style regex.
+
+EXAMPLES
+  # Find all keys containing "name" at any depth
+  jgrep data.json -k name
+
+  # Exact key match (use anchors)
+  jgrep data.json -k '^name$'
+
+  # Multiple key patterns (OR)
+  jgrep data.json -k email -k phone
+
+  # Filter by value
+  jgrep data.json -v 'alice'
+
+  # Key + value together (AND): keys matching "name" with values matching "ali"
+  jgrep data.json -k name -v ali
+
+  # Piped input
+  curl -s https://api.example.com/data | jgrep - -k status
+
+OUTPUT
+  A JSON array of single-key objects for each match, e.g.:
+  [{"name": "alice"}, {"name": "book"}]
+
+  Returns [] when nothing matches.
+  Exits 2 when no -k or -v patterns are provided.
+HELP
+  exit "${1:-0}"
+}
+
+for ((a=1;a<=$#;a++))
+do case "${!a}" in
+'-h'|'--help') usage 0 ;;
+'-k'|'--key'*) [[ "${!a}" == *\=* ]] || ((++a)); Key[${#Key[@]}]="${!a#*\=}" ;;
+'-v'|'--value'*) [[ "${!a}" == *\=* ]] || ((++a)); Value[${#Value[@]}]="${!a#*\=}" ;;
+esac; done
+
+((${#Key[@]} != 0 || ${#Value[@]} != 0)) || { usage 2; }
+
+# Input source: $1 is always the file (or '-' for stdin)
+File="$1"
+[[ -n "$File" ]] || exit 2
+
+# Build the key match condition for jq's test() (regex)
+# Combines all key patterns with OR logic
+if ((${#Key[@]} > 0)); then
+  key_cond='('
+  for ((i=0; i<${#Key[@]}; i++)); do
+    ((i > 0)) && key_cond+=' or '
+    # Escape the pattern for embedding in jq string (backslashes and quotes)
+    escaped="${Key[$i]//\\/\\\\}"
+    escaped="${escaped//\"/\\\"}"
+    key_cond+="(.key | test(\"${escaped}\"))"
+  done
+  key_cond+=')'
+fi
+
+# Build the value match condition
+# Stringifies the value before matching so it works on any type
+if ((${#Value[@]} > 0)); then
+  val_cond='('
+  for ((i=0; i<${#Value[@]}; i++)); do
+    ((i > 0)) && val_cond+=' or '
+    escaped="${Value[$i]//\\/\\\\}"
+    escaped="${escaped//\"/\\\"}"
+    val_cond+="(.value | tostring | test(\"${escaped}\"))"
+  done
+  val_cond+=')'
+fi
+
+# Combine key and value conditions:
+# If both specified, AND them (key must match AND value must match)
+# If only one specified, use just that one
+if [[ -n "${key_cond:-}" && -n "${val_cond:-}" ]]; then
+  select_cond="select(${key_cond} and ${val_cond})"
+elif [[ -n "${key_cond:-}" ]]; then
+  select_cond="select(${key_cond})"
+else
+  select_cond="select(${val_cond})"
+fi
+
+# The full jq filter:
+# Recursively walk all objects at any nesting depth,
+# decompose each into key-value entries, filter by patterns,
+# and reconstruct as single-key objects in an array
+jq_filter="[.. | objects | to_entries[] | ${select_cond} | {(.key): .value}]"
+
+# Run jq on the input
+if [[ "$File" == "-" ]]; then
+  jq "$jq_filter"
+else
+  jq "$jq_filter" "$File"
+fi
